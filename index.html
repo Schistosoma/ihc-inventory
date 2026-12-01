@@ -108,6 +108,10 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
 .btn-danger{background:var(--danger);color:#fff;}
 .btn-success{background:var(--success);color:#fff;}
 
+.env-banner{display:none;background:var(--danger);color:#fff;font-size:13px;font-weight:600;padding:8px 14px;line-height:1.45;}
+.env-banner.show{display:block;}
+.save-info{font-size:11px;color:var(--gray-400);margin-top:1px;}
+.code-box{width:100%;height:90px;padding:8px;border:1.5px solid var(--gray-200);border-radius:8px;font-size:12px;font-family:monospace;word-break:break-all;resize:vertical;}
 .toast{position:fixed;top:70px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.92);color:#fff;padding:9px 18px;border-radius:20px;font-size:13px;font-weight:600;z-index:300;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw;text-align:center;}
 .toast.show{opacity:1;}
 </style>
@@ -119,10 +123,12 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
     <h1>📋 切片免疫室點貨系統</h1>
     <div class="header-actions">
       <button class="btn-sm btn-ghost" onclick="openThemeModal()" title="外觀">🎨</button>
-      <button class="btn-sm btn-add" onclick="openItemModal()">＋ 新增</button>
+      <button class="btn-sm btn-add" onclick="openDraftModal()">💾 暫存</button>
+      <button class="btn-sm btn-ghost" onclick="openItemModal()">＋</button>
       <button class="btn-sm btn-ghost" onclick="resetCounts()">清空</button>
     </div>
   </div>
+  <div class="env-banner" id="envBanner"></div>
   <div class="sheet-tabs" id="sheetTabs"></div>
   <div class="filter-area">
     <div class="search-row">
@@ -140,6 +146,7 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
   <div class="summary-info">
     <div>已盤點 <strong id="countedNum">0</strong> / <span id="totalNum">0</span> 項</div>
     <div>需叫貨：<span class="summary-count" id="orderNum">0</span> 項</div>
+    <div class="save-info" id="saveInfo"></div>
   </div>
   <button class="btn-export" onclick="openExportModal()">📦 完成盤點</button>
 </div>
@@ -184,6 +191,24 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
   </div>
 </div>
 
+<!-- 暫存 -->
+<div class="modal-backdrop" id="draftModal">
+  <div class="modal-box">
+    <div class="modal-header"><h2>💾 暫存盤點進度</h2><button class="icon-btn" onclick="closeModal('draftModal')">✕</button></div>
+    <div class="section-note" style="background:var(--success-bg);border-color:var(--success-border);color:var(--success);" id="draftStatus"></div>
+    <div class="form-group">
+      <label>① 備份到別處（換瀏覽器、換手機、怕資料消失時用）</label>
+      <div class="form-hint" style="margin-bottom:6px;">按「複製暫存碼」後，貼到 LINE 記事本或傳給自己。之後在任何手機開這個網頁，按「貼上還原」就能接著點。</div>
+      <button class="btn-block btn-primary" style="width:100%;" onclick="copyDraftCode()">📋 複製暫存碼</button>
+    </div>
+    <div class="form-group" style="margin-top:16px;">
+      <label>② 從暫存碼還原</label>
+      <textarea id="draftInput" class="code-box" placeholder="把暫存碼貼在這裡"></textarea>
+      <button class="btn-block btn-secondary" style="width:100%;margin-top:6px;" onclick="restoreDraft()">貼上還原</button>
+    </div>
+  </div>
+</div>
+
 <!-- 外觀 -->
 <div class="modal-backdrop" id="themeModal">
   <div class="modal-box">
@@ -215,10 +240,10 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
    ✉️ EmailJS 設定（上傳 GitHub 前填好這 4 個值，詳見 README.md）
    ===================================================================== */
 const EMAIL_CONFIG = {
-  publicKey:  'Dqa86KQYSxVLQTi_E',   // EmailJS → Account → Public Key
-  serviceId:  'service_agocd11',   // EmailJS → Email Services → Service ID
-  templateId: 'template_2q7eqzl',   // EmailJS → Email Templates → Template ID
-  toEmail:    'a01290@ntucc.gov.tw'    // 收件人，多人用逗號分隔，例如 'a@xx.org, b@xx.org'
+  publicKey:  '',   // EmailJS → Account → Public Key
+  serviceId:  '',   // EmailJS → Email Services → Service ID
+  templateId: '',   // EmailJS → Email Templates → Template ID
+  toEmail:    ''    // 收件人，多人用逗號分隔，例如 'a@xx.org, b@xx.org'
 };
 
 /* 品項資料版本：更新預設品項時改這個日期，各裝置會自動換成新清單 */
@@ -250,10 +275,89 @@ function init(){
   items = (defs && defs.version === DATA_VERSION && Array.isArray(defs.items)) ? defs.items : JSON.parse(JSON.stringify(DEFAULT_ITEMS));
   try{ counts = JSON.parse(lsGet(CNT_KEY)) || {}; }catch(e){ counts = {}; }
   const nm = lsGet(NAME_KEY); if(nm) document.getElementById('counterName').value = nm;
+  checkEnv();
   renderAll();
+  updateSaveInfo();
 }
 function saveDefs(){ lsSet(DEF_KEY, JSON.stringify({version:DATA_VERSION, items})); }
-function saveCounts(){ lsSet(CNT_KEY, JSON.stringify(counts)); }
+const SAVED_AT_KEY = 'ihc_inv_saved_at';
+let storageOK = true;
+function saveCounts(){
+  const now = Date.now();
+  lsSet(CNT_KEY, JSON.stringify(counts));
+  lsSet(SAVED_AT_KEY, String(now));
+  storageOK = lsGet(SAVED_AT_KEY) === String(now);
+  updateSaveInfo();
+}
+function fmtTime(ms){ const d=new Date(Number(ms)); return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; }
+function updateSaveInfo(){
+  const el = document.getElementById('saveInfo'); if(!el) return;
+  const at = lsGet(SAVED_AT_KEY);
+  el.textContent = !storageOK ? '⚠ 無法儲存' : (at && Object.keys(counts).length ? `已自動儲存 ${fmtTime(at)}` : '');
+  el.style.color = storageOK ? '' : 'var(--danger)';
+}
+
+/* ---------- 環境檢查：無痕模式 / LINE 內建瀏覽器 ---------- */
+function checkEnv(){
+  const msgs = [];
+  try{ localStorage.setItem('__t','1'); if(localStorage.getItem('__t')!=='1') throw 0; localStorage.removeItem('__t'); }
+  catch(e){ storageOK = false; msgs.push('⚠ 這個瀏覽器無法儲存資料（可能是無痕模式），關閉後盤點紀錄會消失。請改用一般模式的 Safari / Chrome 開啟。'); }
+  const ua = navigator.userAgent || '';
+  if(/\bLine\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(ua)){
+    msgs.push('⚠ 目前在 LINE（或其他 App）內建瀏覽器，紀錄可能被清掉，也跟 Safari 不共用。請點右下角「⋯」→「用預設瀏覽器開啟」。');
+  }
+  const b = document.getElementById('envBanner');
+  if(msgs.length){ b.innerHTML = msgs.map(escapeHtml).join('<br>'); b.classList.add('show'); }
+  // 請瀏覽器盡量不要自動清除本站資料
+  try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+}
+
+/* ---------- 暫存碼 ---------- */
+const DRAFT_PREFIX = 'IHC點貨暫存:';
+function makeDraftCode(){
+  const payload = { v:1, t:Date.now(), who:(document.getElementById('counterName').value||'').trim(), c:counts };
+  return DRAFT_PREFIX + btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+}
+function openDraftModal(){
+  saveCounts();
+  const n = items.filter(isCounted).length;
+  const s = document.getElementById('draftStatus');
+  if(storageOK){
+    s.textContent = `✓ 已存在這台手機的這個瀏覽器（${fmtTime(Date.now())}，已點 ${n} 項）`;
+    s.style.cssText = 'background:var(--success-bg);border-color:var(--success-border);color:var(--success);';
+  } else {
+    s.textContent = `⚠ 這個瀏覽器無法儲存，請務必用下方「複製暫存碼」備份（已點 ${n} 項）`;
+    s.style.cssText = '';
+  }
+  document.getElementById('draftInput').value = '';
+  document.getElementById('draftModal').classList.add('show');
+}
+function copyDraftCode(){
+  const code = makeDraftCode();
+  const done = ()=>showToast('已複製暫存碼，請貼到 LINE 記事本或傳給自己');
+  if(navigator.clipboard && window.isSecureContext){
+    navigator.clipboard.writeText(code).then(done).catch(()=>fallbackCopy(code, done));
+  } else fallbackCopy(code, done);
+}
+function fallbackCopy(text, done){
+  const ta = document.getElementById('draftInput'); ta.value = text; ta.select(); ta.setSelectionRange(0, 9999999);
+  try{ document.execCommand('copy'); done(); }catch(e){ alert('無法自動複製，請手動全選下方文字複製'); }
+}
+function restoreDraft(){
+  let raw = document.getElementById('draftInput').value.trim();
+  const i = raw.indexOf(DRAFT_PREFIX);
+  if(i<0){ alert('看不懂這段暫存碼，請確認有完整複製（開頭是「' + DRAFT_PREFIX + '」）'); return; }
+  raw = raw.slice(i + DRAFT_PREFIX.length).split(/\s/)[0];
+  let p;
+  try{ p = JSON.parse(decodeURIComponent(escape(atob(raw)))); }catch(e){ alert('暫存碼不完整或已損壞，請重新複製'); return; }
+  if(!p || typeof p.c !== 'object'){ alert('暫存碼格式不正確'); return; }
+  const n = Object.keys(p.c).filter(id=>items.some(x=>x.id===id)).length;
+  if(!confirm(`這份暫存是 ${fmtTime(p.t)}${p.who?'（'+p.who+'）':''} 的進度，共 ${n} 筆紀錄。\n還原後會取代目前畫面上的盤點紀錄，確定嗎？`)) return;
+  counts = p.c;
+  if(p.who) document.getElementById('counterName').value = p.who;
+  saveCounts(); renderAll(); closeModal('draftModal');
+  showToast('已還原盤點進度');
+}
 
 function escapeHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 function showToast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),2200); }
