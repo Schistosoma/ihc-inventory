@@ -108,6 +108,8 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
 .btn-danger{background:var(--danger);color:#fff;}
 .btn-success{background:var(--success);color:#fff;}
 
+.save-info.clickable{cursor:pointer;text-decoration:underline dotted;}
+.who-tag{font-size:11px;color:var(--gray-400);}
 .env-banner{display:none;background:var(--danger);color:#fff;font-size:13px;font-weight:600;padding:8px 14px;line-height:1.45;}
 .env-banner.show{display:block;}
 .save-info{font-size:11px;color:var(--gray-400);margin-top:1px;}
@@ -209,6 +211,17 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
   </div>
 </div>
 
+<!-- 同步：姓名 / 通關密碼 -->
+<div class="modal-backdrop" id="syncModal">
+  <div class="modal-box">
+    <div class="modal-header"><h2>👤 盤點人設定</h2></div>
+    <div id="syncModalMsg" class="section-note" style="display:none;"></div>
+    <div class="form-group"><label>你的名字</label><input id="syncName" class="form-control" placeholder="例如：王小明" /><div class="form-hint">會記在每一筆點貨旁邊，讓大家知道是誰點的</div></div>
+    <div class="form-group" id="syncPassGroup"><label>通關密碼</label><input id="syncPass" class="form-control" type="password" autocomplete="off" placeholder="向管理者索取" /></div>
+    <div class="modal-footer"><button class="btn-block btn-primary" onclick="saveSyncSettings()">開始使用</button></div>
+  </div>
+</div>
+
 <!-- 外觀 -->
 <div class="modal-backdrop" id="themeModal">
   <div class="modal-box">
@@ -240,11 +253,17 @@ body{margin:0;padding:0 0 110px;font-family:-apple-system,BlinkMacSystemFont,"Se
    ✉️ EmailJS 設定（上傳 GitHub 前填好這 4 個值，詳見 README.md）
    ===================================================================== */
 const EMAIL_CONFIG = {
-  publicKey:  'Dqa86KQYSxVLQTi_E',   // EmailJS → Account → Public Key
-  serviceId:  'service_agocd11',   // EmailJS → Email Services → Service ID
-  templateId: 'template_2q7eqzl',   // EmailJS → Email Templates → Template ID
-  toEmail:    'a01290@ntucc.gov.tw'    // 收件人，多人用逗號分隔，例如 'a@xx.org, b@xx.org'
+  publicKey:  '',   // EmailJS → Account → Public Key
+  serviceId:  '',   // EmailJS → Email Services → Service ID
+  templateId: '',   // EmailJS → Email Templates → Template ID
+  toEmail:    ''    // 收件人，多人用逗號分隔，例如 'a@xx.org, b@xx.org'
 };
+
+/* =====================================================================
+   ☁ 多人同步設定：填入 Apps Script 部署後的網址（…/exec），詳見 README.md
+   留空 = 單機模式（資料只存在各自手機）
+   ===================================================================== */
+const SYNC_URL = '';
 
 /* 品項資料版本：更新預設品項時改這個日期，各裝置會自動換成新清單 */
 const DATA_VERSION = '2026-11-18b';
@@ -269,20 +288,129 @@ let filterMode = null; // 'todo' | 'order' | null
 function lsGet(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
 function lsSet(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
 
+function withOrder(list){ return list.map((x,i)=>Object.assign({}, x, {order: x.order!=null ? x.order : i+1})); }
 function init(){
-  let defs = null;
-  try{ defs = JSON.parse(lsGet(DEF_KEY)); }catch(e){}
-  items = (defs && defs.version === DATA_VERSION && Array.isArray(defs.items)) ? defs.items : JSON.parse(JSON.stringify(DEFAULT_ITEMS));
-  try{ counts = JSON.parse(lsGet(CNT_KEY)) || {}; }catch(e){ counts = {}; }
-  const nm = lsGet(NAME_KEY); if(nm) document.getElementById('counterName').value = nm;
+  if(SYNC){
+    try{ items = JSON.parse(lsGet(SYNC_ITEMS_KEY)) || []; }catch(e){ items = []; }
+    if(!items.length) items = withOrder(DEFAULT_ITEMS);
+    try{ pending = JSON.parse(lsGet(PENDING_KEY)) || {}; }catch(e){ pending = {}; }
+    try{ counts = Object.assign(JSON.parse(lsGet(SYNC_CNT_KEY)) || {}, pending); }catch(e){ counts = Object.assign({}, pending); }
+  } else {
+    let defs = null;
+    try{ defs = JSON.parse(lsGet(DEF_KEY)); }catch(e){}
+    items = (defs && defs.version === DATA_VERSION && Array.isArray(defs.items)) ? defs.items : JSON.parse(JSON.stringify(DEFAULT_ITEMS));
+    items = withOrder(items);
+    try{ counts = JSON.parse(lsGet(CNT_KEY)) || {}; }catch(e){ counts = {}; }
+  }
+  if(me) document.getElementById('counterName').value = me;
   checkEnv();
   renderAll();
   updateSaveInfo();
+  if(SYNC){
+    if(!me){ openSyncModal(); } else { pull(); if(Object.keys(pending).length) schedulePush(); }
+    setInterval(()=>{ if(!document.hidden) pull(); }, POLL_MS);
+    document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) pull(); });
+    window.addEventListener('online', ()=>{ pull(); schedulePush(); });
+  }
 }
-function saveDefs(){ lsSet(DEF_KEY, JSON.stringify({version:DATA_VERSION, items})); }
+function saveDefs(){ if(!SYNC) lsSet(DEF_KEY, JSON.stringify({version:DATA_VERSION, items})); }
+
+/* =====================================================================
+   ☁ 同步層
+   ===================================================================== */
+const SYNC = !!SYNC_URL;
+const POLL_MS = 15000;
+const SYNC_ITEMS_KEY = 'ihc_inv_sync_items', SYNC_CNT_KEY = 'ihc_inv_sync_counts', PENDING_KEY = 'ihc_inv_sync_pending', PASS_KEY = 'ihc_inv_sync_pass';
+let me = lsGet(NAME_KEY) || '';
+let pass = lsGet(PASS_KEY) || '';
+let pending = {};
+let syncState = 'idle', lastSyncAt = 0, pulling = false, pushing = false, pushTimer = null, deferredRender = false;
+
+async function api(action, body){
+  const res = await fetch(SYNC_URL, {
+    method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+    body: JSON.stringify(Object.assign({action, pass, by: me}, body || {}))
+  });
+  const j = await res.json();
+  if(!j.ok){
+    if(j.err === 'pass'){ openSyncModal('通關密碼不正確，請重新輸入'); }
+    const e = new Error(j.err || 'error'); e.server = true; throw e;
+  }
+  return j;
+}
+function setSync(s){ syncState = s; if(s==='ok') lastSyncAt = Date.now(); updateSaveInfo(); }
+
+async function pull(){
+  if(!SYNC || pulling || !me) return;
+  pulling = true;
+  try{
+    let j = await api('load');
+    if(!j.items.length) j = await api('seed', {items: withOrder(DEFAULT_ITEMS)});
+    applyRemote(j);
+    setSync(Object.keys(pending).length ? 'pending' : 'ok');
+  }catch(e){ if(e.message !== 'pass') setSync('offline'); }
+  finally{ pulling = false; }
+}
+function applyRemote(j){
+  const itemsChanged = JSON.stringify(j.items) !== JSON.stringify(items);
+  const newCounts = Object.assign({}, j.counts, pending);   // 自己還沒上傳的紀錄優先
+  const countsChanged = JSON.stringify(newCounts) !== JSON.stringify(counts);
+  items = j.items; counts = newCounts;
+  lsSet(SYNC_ITEMS_KEY, JSON.stringify(items));
+  lsSet(SYNC_CNT_KEY, JSON.stringify(j.counts));
+  if(!itemsChanged && !countsChanged) return;
+  const ae = document.activeElement;
+  if(ae && ae.classList && ae.classList.contains('qty-input')){ deferredRender = true; return; } // 正在打字時不重畫
+  renderAll();
+}
+function flushDeferredRender(){ if(deferredRender){ deferredRender = false; setTimeout(()=>{ const ae=document.activeElement; if(!(ae && ae.classList && ae.classList.contains('qty-input'))) renderAll(); else deferredRender = true; }, 50); } }
+
+function queueCount(id){
+  pending[id] = counts[id] || {current:null, check:null, orderQty:null};
+  lsSet(PENDING_KEY, JSON.stringify(pending));
+  schedulePush();
+}
+function schedulePush(){ clearTimeout(pushTimer); pushTimer = setTimeout(push, 700); setSync('pending'); }
+async function push(){
+  if(!SYNC || !me) return;
+  if(pushing){ schedulePush(); return; }
+  const batch = Object.assign({}, pending);
+  const ids = Object.keys(batch);
+  if(!ids.length){ setSync('ok'); return; }
+  pushing = true; setSync('saving');
+  try{
+    const j = await api('setCounts', {counts: batch});
+    ids.forEach(id=>{ if(pending[id] === batch[id]) delete pending[id]; });
+    lsSet(PENDING_KEY, JSON.stringify(pending));
+    applyRemote(j);
+    setSync(Object.keys(pending).length ? 'pending' : 'ok');
+    if(Object.keys(pending).length) schedulePush();
+  }catch(e){
+    setSync('offline');
+    if(e.message !== 'pass'){ clearTimeout(pushTimer); pushTimer = setTimeout(push, 8000); }
+  }finally{ pushing = false; }
+}
+
+function openSyncModal(msg){
+  document.getElementById('syncName').value = me;
+  document.getElementById('syncPass').value = pass;
+  const m = document.getElementById('syncModalMsg');
+  m.style.display = msg ? 'block' : 'none'; m.textContent = msg || '';
+  document.getElementById('syncModal').classList.add('show');
+}
+function saveSyncSettings(){
+  const n = document.getElementById('syncName').value.trim();
+  if(!n){ alert('請輸入名字'); return; }
+  me = n; pass = document.getElementById('syncPass').value.trim();
+  lsSet(NAME_KEY, me); lsSet(PASS_KEY, pass);
+  document.getElementById('counterName').value = me;
+  closeModal('syncModal');
+  pull(); if(Object.keys(pending).length) schedulePush();
+}
 const SAVED_AT_KEY = 'ihc_inv_saved_at';
 let storageOK = true;
 function saveCounts(){
+  if(SYNC) return;
   const now = Date.now();
   lsSet(CNT_KEY, JSON.stringify(counts));
   lsSet(SAVED_AT_KEY, String(now));
@@ -292,6 +420,20 @@ function saveCounts(){
 function fmtTime(ms){ const d=new Date(Number(ms)); return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; }
 function updateSaveInfo(){
   const el = document.getElementById('saveInfo'); if(!el) return;
+  if(SYNC){
+    const n = Object.keys(pending).length;
+    const txt = {
+      idle:'☁ 連線中…', saving:'⏳ 上傳中…',
+      pending:`⏳ ${n} 筆待上傳`,
+      ok:`☁ 已同步 ${lastSyncAt ? fmtTime(lastSyncAt).split(' ')[1] : ''}`,
+      offline: n ? `⚠ 離線，${n} 筆待上傳（會自動重試）` : '⚠ 無法連線，顯示的可能不是最新資料'
+    }[syncState] || '';
+    el.textContent = `👤 ${me || '未設定'} · ${txt}`;
+    el.className = 'save-info clickable';
+    el.onclick = ()=>openSyncModal();
+    el.style.color = syncState==='offline' ? 'var(--danger)' : '';
+    return;
+  }
   const at = lsGet(SAVED_AT_KEY);
   el.textContent = !storageOK ? '⚠ 無法儲存' : (at && Object.keys(counts).length ? `已自動儲存 ${fmtTime(at)}` : '');
   el.style.color = storageOK ? '' : 'var(--danger)';
@@ -307,7 +449,7 @@ function checkEnv(){
     msgs.push('⚠ 目前在 LINE（或其他 App）內建瀏覽器，紀錄可能被清掉，也跟 Safari 不共用。請點右下角「⋯」→「用預設瀏覽器開啟」。');
   }
   const b = document.getElementById('envBanner');
-  if(msgs.length){ b.innerHTML = msgs.map(escapeHtml).join('<br>'); b.classList.add('show'); }
+  if(msgs.length && !SYNC){ b.innerHTML = msgs.map(escapeHtml).join('<br>'); b.classList.add('show'); }
   // 請瀏覽器盡量不要自動清除本站資料
   try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
 }
@@ -322,7 +464,10 @@ function openDraftModal(){
   saveCounts();
   const n = items.filter(isCounted).length;
   const s = document.getElementById('draftStatus');
-  if(storageOK){
+  if(SYNC){
+    s.textContent = `☁ 盤點紀錄已同步到雲端，大家共用（已點 ${n} 項）。暫存碼是額外備份用。`;
+    s.style.cssText = 'background:var(--success-bg);border-color:var(--success-border);color:var(--success);';
+  } else if(storageOK){
     s.textContent = `✓ 已存在這台手機的這個瀏覽器（${fmtTime(Date.now())}，已點 ${n} 項）`;
     s.style.cssText = 'background:var(--success-bg);border-color:var(--success-border);color:var(--success);';
   } else {
@@ -353,9 +498,12 @@ function restoreDraft(){
   if(!p || typeof p.c !== 'object'){ alert('暫存碼格式不正確'); return; }
   const n = Object.keys(p.c).filter(id=>items.some(x=>x.id===id)).length;
   if(!confirm(`這份暫存是 ${fmtTime(p.t)}${p.who?'（'+p.who+'）':''} 的進度，共 ${n} 筆紀錄。\n還原後會取代目前畫面上的盤點紀錄，確定嗎？`)) return;
+  const old = counts;
   counts = p.c;
   if(p.who) document.getElementById('counterName').value = p.who;
-  saveCounts(); renderAll(); closeModal('draftModal');
+  saveCounts();
+  if(SYNC){ new Set([...Object.keys(old), ...Object.keys(p.c)]).forEach(id=>{ if(items.some(x=>x.id===id)) queueCount(id); }); }
+  renderAll(); closeModal('draftModal');
   showToast('已還原盤點進度');
 }
 
@@ -446,7 +594,7 @@ function cardInner(it){
     control = `<div class="stepper">
       <button class="step-btn" onclick="stepQty('${it.id}',-1)">−</button>
       <input type="number" inputmode="numeric" min="0" class="qty-input" value="${v}" placeholder="數量"
-        oninput="updateQty('${it.id}',this.value)" />
+        oninput="updateQty('${it.id}',this.value)" onblur="flushDeferredRender()" />
       <button class="step-btn" onclick="stepQty('${it.id}',1)">＋</button>
     </div>`;
   }
@@ -462,6 +610,7 @@ function cardInner(it){
             ${currentBrand==='ALL' ? `<span class="badge b-${escapeHtml(it.brand)}">${escapeHtml(it.brand)}</span>` : ''}
             ${meta}
             ${it.note ? `<span class="note">${escapeHtml(it.note)}</span>` : ''}
+            ${SYNC && counted && c.by ? `<span class="who-tag">✎ ${escapeHtml(c.by)} ${c.at ? fmtTime(c.at).split(' ')[1] : ''}</span>` : ''}
           </div>
         </div>
         <button class="icon-btn" onclick="openItemModal('${it.id}')">編輯</button>
@@ -518,7 +667,11 @@ function updateSummary(){
 }
 
 /* ---------- 盤點操作 ---------- */
-function setCount(id, patch){ counts[id] = Object.assign({}, counts[id], patch); saveCounts(); }
+function setCount(id, patch){
+  counts[id] = Object.assign({}, counts[id], patch, SYNC ? {by: me, at: Date.now()} : {});
+  saveCounts();
+  if(SYNC) queueCount(id);
+}
 
 function updateQty(id, val){
   if(val===''){ setCount(id,{current:null, orderQty:null}); }
@@ -542,9 +695,16 @@ function stepOrder(id, d){
   setCount(id,{orderQty: Math.max(1, orderQty(it)+d)});
   const st = document.getElementById('st_'+id); if(st) st.innerHTML = statusHtml(it);
 }
-function resetCounts(){
-  if(!confirm('確定要清空這次所有的盤點紀錄嗎？')) return;
-  counts = {}; saveCounts(); renderAll(); showToast('已清空盤點紀錄');
+async function clearAllCounts(){
+  if(SYNC){
+    try{ const j = await api('resetCounts'); pending = {}; lsSet(PENDING_KEY,'{}'); counts = {}; applyRemote(j); renderAll(); setSync('ok'); return true; }
+    catch(e){ alert('清空失敗，請確認網路後再試一次'); return false; }
+  }
+  counts = {}; saveCounts(); renderAll(); return true;
+}
+async function resetCounts(){
+  if(!confirm(SYNC ? '確定要清空「所有人」這次的盤點紀錄嗎？（大家的畫面都會一起清空）' : '確定要清空這次所有的盤點紀錄嗎？')) return;
+  if(await clearAllCounts()) showToast('已清空盤點紀錄');
 }
 
 /* ---------- 新增 / 編輯 ---------- */
@@ -566,7 +726,7 @@ function openItemModal(id){
   document.getElementById('deleteItemBtn').style.display = it ? 'block' : 'none';
   document.getElementById('itemModal').classList.add('show');
 }
-function saveItem(){
+async function saveItem(){
   const id = document.getElementById('editItemId').value;
   const name = document.getElementById('editName').value.trim();
   if(!name){ alert('請輸入品項名稱'); return; }
@@ -579,27 +739,41 @@ function saveItem(){
     unit: document.getElementById('editUnit').value.trim() || '支',
     note: document.getElementById('editNote').value.trim() || undefined
   };
+  let saved;
   if(id){
     const it = items.find(x=>x.id===id);
     const typeChanged = isCheckItem(it) !== (data.safety===null);
+    if(data.note === undefined) delete it.note;
     Object.assign(it, data);
-    if(typeChanged){ delete counts[id]; saveCounts(); }
-    showToast('品項已更新');
+    if(typeChanged){ delete counts[id]; saveCounts(); if(SYNC) queueCount(id); }
+    saved = it;
   } else {
-    const nid = 'c'+Date.now();
+    const nid = 'c'+Date.now()+Math.random().toString(36).slice(2,6);
     // 插在同廠牌同分類的最後一筆後面
     let idx = -1; items.forEach((x,i)=>{ if(x.brand===data.brand && x.cat===data.cat) idx=i; });
     if(idx<0) items.forEach((x,i)=>{ if(x.brand===data.brand) idx=i; });
-    items.splice(idx<0?items.length:idx+1, 0, Object.assign({id:nid}, data));
-    showToast('已新增品項');
+    const prev = idx>=0 ? items[idx] : items[items.length-1];
+    const next = idx>=0 ? items[idx+1] : null;
+    const po = prev ? Number(prev.order)||0 : 0;
+    const order = next ? (po + (Number(next.order)||po+1)) / 2 : po + 1;
+    saved = Object.assign({id:nid}, data, {order});
+    items.splice(idx<0?items.length:idx+1, 0, saved);
   }
   saveDefs(); closeModal('itemModal'); renderAll();
+  if(SYNC){
+    try{ applyRemote(await api('saveItem', {item: saved})); showToast(id ? '品項已更新，大家都看得到' : '已新增品項，大家都看得到'); }
+    catch(e){ alert('品項沒有存到雲端，請確認網路後再試一次'); pull(); }
+  } else showToast(id ? '品項已更新' : '已新增品項');
 }
-function deleteCurrentItem(){
+async function deleteCurrentItem(){
   const id = document.getElementById('editItemId').value;
-  if(!id || !confirm('確定要刪除此品項嗎？')) return;
-  items = items.filter(x=>x.id!==id); delete counts[id];
-  saveDefs(); saveCounts(); closeModal('itemModal'); renderAll(); showToast('已刪除品項');
+  if(!id || !confirm(SYNC ? '確定要刪除此品項嗎？（所有人的清單都會一起刪除）' : '確定要刪除此品項嗎？')) return;
+  items = items.filter(x=>x.id!==id); delete counts[id]; delete pending[id];
+  saveDefs(); saveCounts(); closeModal('itemModal'); renderAll();
+  if(SYNC){
+    try{ applyRemote(await api('deleteItem', {id})); showToast('已刪除品項'); }
+    catch(e){ alert('刪除沒有存到雲端，請確認網路後再試一次'); pull(); }
+  } else showToast('已刪除品項');
 }
 
 /* ---------- 叫貨清單 ---------- */
@@ -657,7 +831,7 @@ async function sendEmail(){
     }, { publicKey: EMAIL_CONFIG.publicKey });
     closeModal('exportModal');
     showToast('✉️ 已寄出叫貨清單');
-    setTimeout(()=>{ if(confirm('已寄出！要清空這次的盤點紀錄，準備下次盤點嗎？')){ counts={}; saveCounts(); renderAll(); } }, 300);
+    setTimeout(()=>{ if(confirm(SYNC ? '已寄出！要清空所有人這次的盤點紀錄，準備下次盤點嗎？' : '已寄出！要清空這次的盤點紀錄，準備下次盤點嗎？')){ clearAllCounts(); } }, 300);
   }catch(err){
     alert('寄送失敗：' + (err && (err.text || err.message) || err) + '\n可先用「複製」貼到 LINE 或信件。');
   }finally{
